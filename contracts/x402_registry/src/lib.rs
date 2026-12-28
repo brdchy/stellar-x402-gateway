@@ -1,31 +1,31 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String};
-
-/// Approximate number of Stellar ledgers per 24 hours (~5s per ledger).
-const LEDGERS_PER_DAY: u32 = 17_280;
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env, String,
+};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum RegistryError {
-    AlreadyInitialized = 1,
-    NotInitialized = 2,
+    InvalidInput = 1,
+    QuoteChanged = 2,
     Unauthorized = 3,
     ProviderNotFound = 4,
-    ProviderInactive = 5,
+    MerchantDenied = 5,
     InvalidAmount = 6,
     BudgetExceeded = 7,
     NonceAlreadyUsed = 8,
     BudgetNotFound = 9,
+    Expired = 10,
 }
 
 #[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DataKey {
+enum Key {
     Admin,
-    Provider(String),
-    AgentBudget(Address),
+    Merchant(Address, Address),
+    Provider(String, Address),
+    Budget(Address, Address),
     Receipt(String),
 }
 
@@ -36,17 +36,15 @@ pub struct Provider {
     pub payout: Address,
     pub asset: Address,
     pub price: i128,
-    pub active: bool,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentBudget {
-    pub agent: Address,
     pub owner: Address,
     pub daily_limit: i128,
     pub spent_today: i128,
-    pub last_reset_ledger: u32,
+    pub day: u64,
 }
 
 #[contracttype]
@@ -55,35 +53,60 @@ pub struct PaymentReceipt {
     pub nonce: String,
     pub provider_id: String,
     pub agent: Address,
+    pub payout: Address,
     pub asset: Address,
     pub amount: i128,
     pub ledger: u32,
+    pub paid_at: u64,
+    pub spent_today: i128,
+    pub daily_limit: i128,
+}
+
+#[contractevent]
+pub struct Paid {
+    #[topic]
+    pub agent: Address,
+    #[topic]
+    pub provider_id: String,
+    pub nonce: String,
+    pub asset: Address,
+    pub amount: i128,
 }
 
 #[contract]
 pub struct X402Registry;
 
+fn day(env: &Env) -> u64 {
+    env.ledger().timestamp() / 86_400
+}
+
 #[contractimpl]
 impl X402Registry {
-    /// Initializes the registry contract with an administrator address.
-    pub fn initialize(env: Env, admin: Address) -> Result<(), RegistryError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(RegistryError::AlreadyInitialized);
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&Key::Admin, &admin);
+    }
+
+    pub fn get_admin(env: Env) -> Address {
+        env.storage().instance().get(&Key::Admin).unwrap()
+    }
+
+    /// Only this merchant and payout pair may be used, even after registration.
+    pub fn set_merchant(env: Env, merchant: Address, payout: Address, allowed: bool) {
+        Self::get_admin(env.clone()).require_auth();
+        let key = Key::Merchant(merchant, payout);
+        if allowed {
+            env.storage().persistent().set(&key, &true);
+        } else {
+            env.storage().persistent().remove(&key);
         }
-        admin.require_auth();
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        Ok(())
     }
 
-    /// Returns the administrator address if the contract is initialized.
-    pub fn get_admin(env: Env) -> Result<Address, RegistryError> {
+    pub fn is_allowed(env: Env, merchant: Address, payout: Address) -> bool {
         env.storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(RegistryError::NotInitialized)
+            .persistent()
+            .has(&Key::Merchant(merchant, payout))
     }
 
-    /// Registers or updates a paid API provider endpoint in the registry.
     pub fn register_provider(
         env: Env,
         owner: Address,
@@ -92,153 +115,165 @@ impl X402Registry {
         asset: Address,
         price: i128,
     ) -> Result<(), RegistryError> {
+        owner.require_auth();
         if price <= 0 {
             return Err(RegistryError::InvalidAmount);
         }
-        owner.require_auth();
-
-        let key = DataKey::Provider(provider_id);
-        if let Some(existing) = env.storage().persistent().get::<DataKey, Provider>(&key) {
+        if provider_id.is_empty() || provider_id.len() > 128 {
+            return Err(RegistryError::InvalidInput);
+        }
+        if !Self::is_allowed(env.clone(), owner.clone(), payout.clone()) {
+            return Err(RegistryError::MerchantDenied);
+        }
+        let key = Key::Provider(provider_id, asset.clone());
+        let store = env.storage().persistent();
+        if let Some(existing) = store.get::<_, Provider>(&key) {
             if existing.owner != owner {
                 return Err(RegistryError::Unauthorized);
             }
         }
-
-        let provider = Provider {
-            owner,
-            payout,
-            asset,
-            price,
-            active: true,
-        };
-        env.storage().persistent().set(&key, &provider);
+        store.set(
+            &key,
+            &Provider {
+                owner,
+                payout,
+                asset,
+                price,
+            },
+        );
         Ok(())
     }
 
-    /// Returns a registered provider by its identifier.
-    pub fn get_provider(env: Env, provider_id: String) -> Option<Provider> {
+    pub fn get_provider(env: Env, provider_id: String, asset: Address) -> Option<Provider> {
         env.storage()
             .persistent()
-            .get(&DataKey::Provider(provider_id))
+            .get(&Key::Provider(provider_id, asset))
     }
 
-    /// Sets or updates the daily spending budget for an AI agent.
+    /// Joint enrollment prevents squatting. Only the original owner can change a cap.
+    /// Setting a zero cap pauses the session without resetting its spending history.
     pub fn set_agent_budget(
         env: Env,
         owner: Address,
         agent: Address,
+        asset: Address,
         daily_limit: i128,
     ) -> Result<(), RegistryError> {
-        if daily_limit <= 0 {
+        owner.require_auth();
+        if daily_limit < 0 {
             return Err(RegistryError::InvalidAmount);
         }
-        owner.require_auth();
-
-        let key = DataKey::AgentBudget(agent.clone());
-        let current_ledger = env.ledger().sequence();
-        let spent_today = match env.storage().persistent().get::<DataKey, AgentBudget>(&key) {
-            Some(existing) => {
-                if existing.owner != owner {
-                    return Err(RegistryError::Unauthorized);
-                }
-                if current_ledger.saturating_sub(existing.last_reset_ledger) >= LEDGERS_PER_DAY {
-                    0
-                } else {
-                    existing.spent_today
-                }
+        let prior = Self::get_agent_budget(env.clone(), agent.clone(), asset.clone());
+        let spent_today = if let Some(budget) = prior {
+            if budget.owner != owner {
+                return Err(RegistryError::Unauthorized);
             }
-            None => 0,
+            budget.spent_today
+        } else {
+            if agent != owner {
+                agent.require_auth();
+            }
+            0
         };
-
-        let budget = AgentBudget {
-            agent,
-            owner,
-            daily_limit,
-            spent_today,
-            last_reset_ledger: current_ledger,
-        };
-        env.storage().persistent().set(&key, &budget);
+        env.storage().persistent().set(
+            &Key::Budget(agent, asset),
+            &AgentBudget {
+                owner,
+                daily_limit,
+                spent_today,
+                day: day(&env),
+            },
+        );
         Ok(())
     }
 
-    /// Returns the configured budget for an AI agent.
-    pub fn get_agent_budget(env: Env, agent: Address) -> Option<AgentBudget> {
-        env.storage().persistent().get(&DataKey::AgentBudget(agent))
+    pub fn get_agent_budget(env: Env, agent: Address, asset: Address) -> Option<AgentBudget> {
+        let mut budget: AgentBudget = env.storage().persistent().get(&Key::Budget(agent, asset))?;
+        let today = day(&env);
+        if budget.day != today {
+            budget.spent_today = 0;
+            budget.day = today;
+        }
+        Some(budget)
     }
 
-    /// Records and verifies an x402 payment receipt with replay protection and budget enforcement.
+    /// The signed invocation binds the quote. A failed transfer rolls back all writes.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_receipt(
         env: Env,
         agent: Address,
         provider_id: String,
         nonce: String,
+        asset: Address,
+        payout: Address,
         amount: i128,
+        expires_at: u64,
     ) -> Result<PaymentReceipt, RegistryError> {
-        if amount <= 0 {
-            return Err(RegistryError::InvalidAmount);
-        }
         agent.require_auth();
-
-        let receipt_key = DataKey::Receipt(nonce.clone());
-        if env.storage().persistent().has(&receipt_key) {
+        let now = env.ledger().timestamp();
+        if now >= expires_at {
+            return Err(RegistryError::Expired);
+        }
+        if nonce.len() != 32 || payout == agent {
+            return Err(RegistryError::InvalidInput);
+        }
+        let store = env.storage().persistent();
+        let receipt_key = Key::Receipt(nonce.clone());
+        if store.has(&receipt_key) {
             return Err(RegistryError::NonceAlreadyUsed);
         }
-
-        let provider: Provider = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Provider(provider_id.clone()))
+        let provider = Self::get_provider(env.clone(), provider_id.clone(), asset.clone())
             .ok_or(RegistryError::ProviderNotFound)?;
-
-        if !provider.active {
-            return Err(RegistryError::ProviderInactive);
+        if payout != provider.payout || amount != provider.price {
+            return Err(RegistryError::QuoteChanged);
         }
-        if amount < provider.price {
-            return Err(RegistryError::InvalidAmount);
+        if !Self::is_allowed(env.clone(), provider.owner, payout.clone()) {
+            return Err(RegistryError::MerchantDenied);
         }
+        let mut budget = Self::get_agent_budget(env.clone(), agent.clone(), asset.clone())
+            .ok_or(RegistryError::BudgetNotFound)?;
+        budget.spent_today = budget
+            .spent_today
+            .checked_add(amount)
+            .filter(|&n| n <= budget.daily_limit)
+            .ok_or(RegistryError::BudgetExceeded)?;
+        store.set(&Key::Budget(agent.clone(), asset.clone()), &budget);
 
-        let current_ledger = env.ledger().sequence();
-        let budget_key = DataKey::AgentBudget(agent.clone());
-        if let Some(mut budget) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, AgentBudget>(&budget_key)
-        {
-            if current_ledger.saturating_sub(budget.last_reset_ledger) >= LEDGERS_PER_DAY {
-                budget.spent_today = 0;
-                budget.last_reset_ledger = current_ledger;
-            }
-            let new_spent = budget
-                .spent_today
-                .checked_add(amount)
-                .ok_or(RegistryError::BudgetExceeded)?;
-            if new_spent > budget.daily_limit {
-                return Err(RegistryError::BudgetExceeded);
-            }
-            budget.spent_today = new_spent;
-            env.storage().persistent().set(&budget_key, &budget);
-        }
-
+        token::TokenClient::new(&env, &asset).transfer(&agent, &payout, &amount);
         let receipt = PaymentReceipt {
-            nonce,
-            provider_id,
-            agent,
-            asset: provider.asset,
+            nonce: nonce.clone(),
+            provider_id: provider_id.clone(),
+            agent: agent.clone(),
+            asset: asset.clone(),
+            payout,
             amount,
-            ledger: current_ledger,
+            paid_at: now,
+            ledger: env.ledger().sequence(),
+            daily_limit: budget.daily_limit,
+            spent_today: budget.spent_today,
         };
-        env.storage().persistent().set(&receipt_key, &receipt);
+        store.set(&receipt_key, &receipt);
+        Paid {
+            agent,
+            provider_id,
+            nonce,
+            asset,
+            amount,
+        }
+        .publish(&env);
         Ok(receipt)
     }
 
-    /// Returns true if a payment nonce has already been recorded.
     pub fn is_nonce_used(env: Env, nonce: String) -> bool {
-        env.storage().persistent().has(&DataKey::Receipt(nonce))
+        env.storage().persistent().has(&Key::Receipt(nonce))
     }
 
-    /// Returns a stored payment receipt by nonce.
     pub fn get_receipt(env: Env, nonce: String) -> Option<PaymentReceipt> {
-        env.storage().persistent().get(&DataKey::Receipt(nonce))
+        env.storage().persistent().get(&Key::Receipt(nonce))
+    }
+
+    pub fn verify_receipt(env: Env, receipt: PaymentReceipt) -> bool {
+        Self::get_receipt(env, receipt.nonce.clone()) == Some(receipt)
     }
 }
 

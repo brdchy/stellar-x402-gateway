@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#0b0c0e" />
+    <title>Orbit402 · Stellar payment console</title>
+    <link rel="icon" href="/static/mark.svg" />
+    <link rel="stylesheet" href="/static/style.css" />
+    <script defer src="/static/orbit.js"></script>
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="/"
+          ><img src="/static/mark.svg" alt="" width="38" height="38" />Orbit<span>402</span></a
+        >
+        <nav aria-label="Main">
+          <a class="current" href="#console">Console</a><a href="#receipts">Receipts</a
+          ><a
+            href="https://github.com/brdchy/stellar-x402-gateway#quick-start"
+            target="_blank"
+            rel="noopener"
+            >Docs <i data-icon="external"></i
+          ></a>
+        </nav>
+        <div class="network"><span class="dot"></span><span id="network">Connecting</span></div>
+        <a
+          class="github"
+          href="https://github.com/brdchy/stellar-x402-gateway"
+          aria-label="View on GitHub"
+          target="_blank"
+          rel="noopener"
+          ><i data-icon="github"></i
+        ></a>
+      </div>
+    </header>
+    <main id="console" class="wrap">
+      <section class="panel hero">
+        <div class="stage">
+          <div class="art" aria-hidden="true">
+            <canvas id="planet" width="1320" height="560"></canvas>
+            <span class="ledger"
+              ><i data-icon="layers"></i><span id="ledger">Connecting</span></span
+            >
+          </div>
+          <div class="control">
+            <div class="eyebrow"><i data-icon="terminal"></i> X402 GATEWAY</div>
+            <h1>Payment playground</h1>
+            <p>Run a paid API request from HTTP 402 to settlement on Stellar.</p>
+            <div class="action">
+              <label class="picker"
+                ><span class="verb">GET</span
+                ><select id="path" aria-label="Paid API endpoint"></select
+                ><i data-icon="down"></i
+              ></label>
+              <button id="run" disabled><i data-icon="play"></i><span>Try 402 Flow</span></button>
+            </div>
+            <input
+              id="summary"
+              aria-label="Text for summary"
+              placeholder="Optional text to summarize"
+              maxlength="400"
+              hidden
+            />
+            <div class="cost">
+              <strong id="cost">—</strong><span>per call</span><span class="sep">·</span
+              ><span id="wallet">Loading wallet</span>
+            </div>
+          </div>
+        </div>
+        <ol class="steps" aria-label="Payment stages"></ol>
+        <div id="output" hidden aria-live="polite">
+          <div class="head">
+            <div class="outtitle">
+              <span id="state"></span
+              ><a id="prooflink" target="_blank" rel="noopener" hidden>View transaction ↗</a>
+            </div>
+            <button id="close" class="icon" aria-label="Close response">
+              <i data-icon="close"></i>
+            </button>
+          </div>
+          <pre id="result"></pre>
+        </div>
+      </section>
+      <div class="grid">
+        <section class="panel endpoints">
+          <div class="head">
+            <h2><i data-icon="grid"></i> API endpoints <span class="count" id="count">0</span></h2>
+            <span class="unit">Price / call</span>
+          </div>
+          <div id="routes"></div>
+        </section>
+        <section class="panel budget">
+          <div class="head">
+            <h2><i data-icon="wallet"></i> Agent budget</h2>
+            <span class="unit">Daily limits</span>
+          </div>
+          <div class="agent">
+            <span><i data-icon="bot"></i> Playground agent</span
+            ><button class="copy" id="agent" title="Copy public address"></button>
+          </div>
+          <div id="bars"></div>
+          <div class="reset">
+            <i data-icon="clock"></i> Resets at 00:00 UTC <span id="remaining"></span>
+          </div>
+        </section>
+      </div>
+      <section class="panel stream" id="receipts">
+        <div class="head">
+          <h2><i data-icon="pulse"></i> Receipt stream</h2>
+          <div class="filters">
+            <span class="live" id="live"></span>
+            <label
+              ><select aria-label="Filter by asset" id="filter">
+                <option value="">All assets</option>
+                <option>XLM</option>
+                <option>USDC</option>
+                <option>EURC</option></select
+              ><i data-icon="down"></i
+            ></label>
+          </div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Endpoint</th>
+                <th>Amount</th>
+                <th>Agent</th>
+                <th>Transaction</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <button id="more" hidden>Show more receipts <i data-icon="down"></i></button>
+      </section>
+    </main>
+    <footer class="wrap">
+      <span>Orbit402 / Stellar Soroban</span><a id="contract" target="_blank" rel="noopener"></a>
+    </footer>
+  </body>
+</html>

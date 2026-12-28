@@ -1,102 +1,218 @@
 use super::*;
-use soroban_sdk::{testutils::Address as _, Address, Env, String};
+use soroban_sdk::testutils::{Address as _, EnvTestConfig, Ledger as _};
 
-#[test]
-fn test_initialize_and_prevent_reinit() {
-    let env = Env::default();
-    env.mock_all_auths();
+struct Fixture {
+    env: Env,
+    id: Address,
+    merchant: Address,
+    payout: Address,
+    agent: Address,
+    asset: Address,
+    path: String,
+    nonce: String,
+}
 
-    let contract_id = env.register(X402Registry, ());
-    let client = X402RegistryClient::new(&env, &contract_id);
+impl Fixture {
+    fn new() -> Self {
+        let mut env = Env::default();
+        env.set_config(EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let id = env.register(X402Registry, (&admin,));
+        let merchant = Address::generate(&env);
+        let payout = Address::generate(&env);
+        let agent = Address::generate(&env);
+        let asset = env
+            .register_stellar_asset_contract_v2(admin.clone())
+            .address();
+        token::StellarAssetClient::new(&env, &asset).mint(&agent, &200);
+        let path = String::from_str(&env, "/api/v1/price-feed");
+        let nonce = String::from_str(&env, "0123456789abcdef0123456789abcdef");
+        let c = X402RegistryClient::new(&env, &id);
+        assert_eq!(c.get_admin(), admin);
+        c.set_merchant(&merchant, &payout, &true);
+        c.register_provider(&merchant, &path, &payout, &asset, &100);
+        Self {
+            env,
+            id,
+            merchant,
+            payout,
+            agent,
+            asset,
+            path,
+            nonce,
+        }
+    }
 
-    let admin = Address::generate(&env);
-    client.initialize(&admin);
-    assert_eq!(client.get_admin(), admin);
-
-    let second = client.try_initialize(&admin);
-    assert_eq!(second, Err(Ok(RegistryError::AlreadyInitialized)));
+    fn client(&self) -> X402RegistryClient<'_> {
+        X402RegistryClient::new(&self.env, &self.id)
+    }
+    fn budget(&self, n: i128) {
+        self.client()
+            .set_agent_budget(&self.agent, &self.agent, &self.asset, &n);
+    }
+    fn spent(&self) -> i128 {
+        self.client()
+            .get_agent_budget(&self.agent, &self.asset)
+            .unwrap()
+            .spent_today
+    }
+    fn pay(&self) -> Result<PaymentReceipt, RegistryError> {
+        self.client()
+            .try_record_receipt(
+                &self.agent,
+                &self.path,
+                &self.nonce,
+                &self.asset,
+                &self.payout,
+                &100,
+                &200_000,
+            )
+            .map(|r| r.unwrap())
+            .map_err(|e| e.unwrap())
+    }
 }
 
 #[test]
-fn test_register_provider_and_record_receipt_with_budget() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let contract_id = env.register(X402Registry, ());
-    let client = X402RegistryClient::new(&env, &contract_id);
-
-    let admin = Address::generate(&env);
-    let provider_owner = Address::generate(&env);
-    let payout = Address::generate(&env);
-    let asset = Address::generate(&env);
-    let agent_owner = Address::generate(&env);
-    let agent = Address::generate(&env);
-
-    client.initialize(&admin);
-
-    let provider_id = String::from_str(&env, "price-feed");
-    client.register_provider(&provider_owner, &provider_id, &payout, &asset, &100);
-
-    let stored_provider = client.get_provider(&provider_id).unwrap();
-    assert_eq!(stored_provider.price, 100);
-    assert_eq!(stored_provider.payout, payout);
-    assert!(stored_provider.active);
-
-    client.set_agent_budget(&agent_owner, &agent, &250);
-    let budget = client.get_agent_budget(&agent).unwrap();
-    assert_eq!(budget.daily_limit, 250);
-    assert_eq!(budget.spent_today, 0);
-
-    let nonce_1 = String::from_str(&env, "nonce-001");
-    let receipt_1 = client.record_receipt(&agent, &provider_id, &nonce_1, &100);
-    assert_eq!(receipt_1.amount, 100);
-    assert!(client.is_nonce_used(&nonce_1));
-
-    // Replay with the same nonce must fail
-    let replay = client.try_record_receipt(&agent, &provider_id, &nonce_1, &100);
-    assert_eq!(replay, Err(Ok(RegistryError::NonceAlreadyUsed)));
-
-    // Second valid payment within daily budget
-    let nonce_2 = String::from_str(&env, "nonce-002");
-    client.record_receipt(&agent, &provider_id, &nonce_2, &150);
-    assert_eq!(client.get_agent_budget(&agent).unwrap().spent_today, 250);
-
-    // Third payment exceeding daily budget (250 + 100 > 250) must fail
-    let nonce_3 = String::from_str(&env, "nonce-003");
-    let over_budget = client.try_record_receipt(&agent, &provider_id, &nonce_3, &100);
-    assert_eq!(over_budget, Err(Ok(RegistryError::BudgetExceeded)));
-    assert!(!client.is_nonce_used(&nonce_3));
+fn transfer_and_verify_exact_receipt_once() {
+    let f = Fixture::new();
+    let c = f.client();
+    let sac = token::TokenClient::new(&f.env, &f.asset);
+    f.budget(200);
+    let mut r = f.pay().unwrap();
+    assert!(c.verify_receipt(&r));
+    r.amount += 1;
+    assert!(!c.verify_receipt(&r));
+    assert_eq!(f.pay(), Err(RegistryError::NonceAlreadyUsed));
+    assert_eq!(sac.balance(&f.payout), 100);
+    assert_eq!(sac.balance(&f.agent), 100);
+    assert_eq!(f.spent(), 100);
 }
 
 #[test]
-fn test_reject_underpayment_and_unknown_provider() {
-    let env = Env::default();
-    env.mock_all_auths();
+fn budget_required_and_midnight_utc_reset() {
+    let mut f = Fixture::new();
+    f.env.ledger().set_timestamp(86_390);
+    assert_eq!(f.pay(), Err(RegistryError::BudgetNotFound));
+    f.budget(100);
+    f.pay().unwrap();
+    f.nonce = String::from_str(&f.env, "11111111111111111111111111111111");
+    f.budget(0);
+    f.budget(199);
+    assert_eq!(f.spent(), 100);
+    assert_eq!(f.pay(), Err(RegistryError::BudgetExceeded));
+    assert!(!f.client().is_nonce_used(&f.nonce));
+    f.env.ledger().set_timestamp(86_400);
+    assert_eq!(f.spent(), 0);
+    f.pay().unwrap();
+    assert_eq!(f.spent(), 100);
+}
 
-    let contract_id = env.register(X402Registry, ());
-    let client = X402RegistryClient::new(&env, &contract_id);
-
-    let owner = Address::generate(&env);
-    let payout = Address::generate(&env);
-    let asset = Address::generate(&env);
-    let agent = Address::generate(&env);
-
-    let provider_id = String::from_str(&env, "summarize");
-    client.register_provider(&owner, &provider_id, &payout, &asset, &500);
-
-    let underpay = client.try_record_receipt(
-        &agent,
-        &provider_id,
-        &String::from_str(&env, "nonce-low"),
-        &100,
+#[test]
+fn agent_cannot_raise_delegated_limit() {
+    let f = Fixture::new();
+    let c = f.client();
+    c.set_agent_budget(&f.merchant, &f.agent, &f.asset, &10);
+    assert_eq!(
+        c.try_set_agent_budget(&f.agent, &f.agent, &f.asset, &200),
+        Err(Ok(RegistryError::Unauthorized))
     );
-    assert_eq!(underpay, Err(Ok(RegistryError::InvalidAmount)));
+    assert_eq!(f.pay(), Err(RegistryError::BudgetExceeded));
+}
 
-    let unknown = client.try_record_receipt(
-        &agent,
-        &String::from_str(&env, "missing-api"),
-        &String::from_str(&env, "nonce-missing"),
-        &500,
+#[test]
+fn revoked_merchant_and_provider_takeover() {
+    let f = Fixture::new();
+    let c = f.client();
+    f.budget(100);
+    assert_eq!(
+        c.try_register_provider(&f.agent, &f.path, &f.payout, &f.asset, &1),
+        Err(Ok(RegistryError::MerchantDenied))
     );
-    assert_eq!(unknown, Err(Ok(RegistryError::ProviderNotFound)));
+    c.set_merchant(&f.agent, &f.payout, &true);
+    assert_eq!(
+        c.try_register_provider(&f.agent, &f.path, &f.payout, &f.asset, &1),
+        Err(Ok(RegistryError::Unauthorized))
+    );
+    c.set_merchant(&f.merchant, &f.payout, &false);
+    assert_eq!(f.pay(), Err(RegistryError::MerchantDenied));
+    assert_eq!(f.spent(), 0);
+}
+
+#[test]
+fn changed_price_payout_unknown_provider_and_expiry() {
+    let mut f = Fixture::new();
+    let c = f.client();
+    f.budget(500);
+    for price in [99, 101] {
+        assert_eq!(
+            c.try_record_receipt(&f.agent, &f.path, &f.nonce, &f.asset, &f.payout, &price, &10),
+            Err(Ok(RegistryError::QuoteChanged))
+        );
+    }
+    assert_eq!(
+        c.try_record_receipt(
+            &f.agent,
+            &f.path,
+            &f.nonce,
+            &f.asset,
+            &f.merchant,
+            &100,
+            &10
+        ),
+        Err(Ok(RegistryError::QuoteChanged))
+    );
+    f.path = String::from_str(&f.env, "unknown");
+    assert_eq!(f.pay(), Err(RegistryError::ProviderNotFound));
+    f.env.ledger().set_timestamp(200_000);
+    assert_eq!(f.pay(), Err(RegistryError::Expired));
+    assert_eq!(f.spent(), 0);
+}
+
+#[test]
+fn transfer_failure_rolls_back() {
+    let f = Fixture::new();
+    let c = f.client();
+    f.budget(500);
+    c.register_provider(&f.merchant, &f.path, &f.payout, &f.asset, &300);
+    assert!(c
+        .try_record_receipt(&f.agent, &f.path, &f.nonce, &f.asset, &f.payout, &300, &10)
+        .is_err());
+    assert_eq!(f.spent(), 0);
+    assert!(!c.is_nonce_used(&f.nonce));
+}
+
+#[test]
+fn currencies_have_independent_caps() {
+    let mut f = Fixture::new();
+    f.budget(0);
+    let xlm = f.asset.clone();
+    f.asset = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    token::StellarAssetClient::new(&f.env, &f.asset).mint(&f.agent, &100);
+    let c = f.client();
+    c.register_provider(&f.merchant, &f.path, &f.payout, &f.asset, &100);
+    assert_eq!(f.pay(), Err(RegistryError::BudgetNotFound));
+    f.budget(100);
+    f.pay().unwrap();
+    assert_eq!(c.get_agent_budget(&f.agent, &xlm).unwrap().spent_today, 0);
+    assert_eq!(f.spent(), 100);
+}
+
+#[test]
+fn admin_auth_enforced() {
+    let f = Fixture::new();
+    f.env.mock_auths(&[]);
+    assert!(f
+        .client()
+        .try_set_merchant(&f.agent, &f.agent, &true)
+        .is_err());
+    assert!(f
+        .client()
+        .try_set_agent_budget(&f.agent, &f.agent, &f.asset, &500)
+        .is_err());
 }

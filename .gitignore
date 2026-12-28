@@ -34,3 +34,11 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+.env.*
+*.sqlite*
+*.db*
+*.log
+*.seed
+*.secret
+*.toml.local
+test_snapshots/
